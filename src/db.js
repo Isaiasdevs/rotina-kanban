@@ -1,68 +1,67 @@
-const fs = require('fs');
-const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
+require('dotenv').config();
+const { Pool } = require('pg');
 
-const DB_PATH = path.join(__dirname, '..', 'data', 'rotina-kanban.sqlite');
+const DATABASE_URL = process.env.DATABASE_URL;
 
-function openDb() {
-  return new sqlite3.Database(DB_PATH);
+if (!DATABASE_URL) {
+  throw new Error('DATABASE_URL não configurada no ambiente.');
 }
 
-function runAsync(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function onRun(err) {
-      if (err) return reject(err);
-      resolve({ lastID: this.lastID, changes: this.changes });
-    });
-  });
+function shouldUseSsl() {
+  const flag = String(process.env.DATABASE_SSL || '').toLowerCase();
+  if (flag === 'true' || flag === '1' || flag === 'require') return true;
+  if (flag === 'false' || flag === '0') return false;
+  return process.env.NODE_ENV === 'production';
 }
 
-function allAsync(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows);
-    });
-  });
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: shouldUseSsl() ? { rejectUnauthorized: false } : false,
+});
+
+function query(sql, params = []) {
+  return pool.query(sql, params);
 }
 
-async function ensureColumn(db, table, column, definition) {
-  const cols = await allAsync(db, `PRAGMA table_info(${table})`);
-  const exists = cols.some((c) => c.name === column);
-  if (!exists) {
-    await runAsync(db, `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+async function withTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      // ignora erro secundário de rollback
+    }
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
 async function initDb() {
-  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-  const db = openDb();
-
-  await runAsync(db, 'PRAGMA foreign_keys = ON;');
-
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+  await query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`
-  );
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
 
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS sessions (
+  await query(`
+    CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
-      user_id INTEGER NOT NULL,
-      expires_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    )`
-  );
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TIMESTAMPTZ NOT NULL
+    )
+  `);
 
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS tickets (
+  await query(`
+    CREATE TABLE IF NOT EXISTS tickets (
       id TEXT NOT NULL,
       user_id INTEGER NOT NULL,
       title TEXT NOT NULL,
@@ -71,91 +70,90 @@ async function initDb() {
       priority TEXT NOT NULL CHECK (priority IN ('baixa', 'media', 'alta')),
       status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'waiting_approval', 'done')),
       due_date TEXT,
-      archived_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      archived_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (user_id, id),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    )`
-  );
+    )
+  `);
 
-  // Migração segura para bancos SQLite já existentes
-  await ensureColumn(db, 'tickets', 'description', "TEXT NOT NULL DEFAULT ''");
-  await ensureColumn(db, 'tickets', 'requester', "TEXT NOT NULL DEFAULT ''");
-  await ensureColumn(db, 'tickets', 'due_date', 'TEXT');
-  await ensureColumn(db, 'tickets', 'archived_at', 'TEXT');
+  // Migrações incrementais seguras caso o schema já exista
+  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''`);
+  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS requester TEXT NOT NULL DEFAULT ''`);
+  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS due_date TEXT`);
+  await query(`ALTER TABLE tickets ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ`);
 
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS ticket_sequences (
-      user_id INTEGER NOT NULL,
-      last_number INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (user_id),
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    )`
-  );
+  await query(`
+    CREATE TABLE IF NOT EXISTS ticket_sequences (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      last_number INTEGER NOT NULL DEFAULT 0
+    )
+  `);
 
-  await runAsync(
-    db,
-    `INSERT OR IGNORE INTO ticket_sequences (user_id, last_number)
-     SELECT
-       user_id,
-       COALESCE(MAX(CAST(SUBSTR(id, 5) AS INTEGER)), 0)
-     FROM tickets
-     WHERE id GLOB 'TKT-[0-9]*'
-     GROUP BY user_id`
-  );
+  await query(`
+    INSERT INTO ticket_sequences (user_id, last_number)
+    SELECT
+      user_id,
+      COALESCE(MAX(SUBSTRING(id FROM 5)::INTEGER), 0)
+    FROM tickets
+    WHERE id ~ '^TKT-[0-9]+$'
+    GROUP BY user_id
+    ON CONFLICT (user_id) DO NOTHING
+  `);
 
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS ticket_checklist (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+  await query(`
+    CREATE TABLE IF NOT EXISTS ticket_checklist (
+      id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL,
       ticket_id TEXT NOT NULL,
       text TEXT NOT NULL,
       done INTEGER NOT NULL DEFAULT 0,
       position INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       FOREIGN KEY (user_id, ticket_id) REFERENCES tickets(user_id, id) ON DELETE CASCADE
-    )`
-  );
+    )
+  `);
 
-  await runAsync(
-    db,
-    `CREATE TABLE IF NOT EXISTS ticket_notes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+  await query(`
+    CREATE TABLE IF NOT EXISTS ticket_notes (
+      id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL,
       ticket_id TEXT NOT NULL,
       kind TEXT NOT NULL DEFAULT 'comment',
       note TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       FOREIGN KEY (user_id, ticket_id) REFERENCES tickets(user_id, id) ON DELETE CASCADE
-    )`
-  );
+    )
+  `);
 
-  // Migração segura para ticket_checklist e ticket_notes já existentes
-  await ensureColumn(db, 'ticket_checklist', 'position', 'INTEGER NOT NULL DEFAULT 0');
-  await ensureColumn(db, 'ticket_checklist', 'created_at', 'TEXT');
-  await ensureColumn(db, 'ticket_notes', 'kind', "TEXT NOT NULL DEFAULT 'comment'");
+  await query(`ALTER TABLE ticket_checklist ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0`);
+  await query(`ALTER TABLE ticket_checklist ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`);
+  await query(`ALTER TABLE ticket_notes ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'comment'`);
 
-  await runAsync(
-    db,
-    `CREATE INDEX IF NOT EXISTS idx_tickets_user_archived
-      ON tickets(user_id, archived_at)`
-  );
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_tickets_user_archived
+      ON tickets(user_id, archived_at)
+  `);
 
-  await runAsync(
-    db,
-    `CREATE INDEX IF NOT EXISTS idx_checklist_ticket
-      ON ticket_checklist(user_id, ticket_id)`
-  );
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_checklist_ticket
+      ON ticket_checklist(user_id, ticket_id)
+  `);
 
-  await runAsync(
-    db,
-    `CREATE INDEX IF NOT EXISTS idx_notes_ticket
-      ON ticket_notes(user_id, ticket_id)`
-  );
-
-  db.close();
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_notes_ticket
+      ON ticket_notes(user_id, ticket_id)
+  `);
 }
 
-module.exports = { openDb, runAsync, allAsync, initDb };
+async function closeDb() {
+  await pool.end();
+}
+
+module.exports = {
+  pool,
+  query,
+  withTransaction,
+  initDb,
+  closeDb,
+};
