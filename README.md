@@ -22,7 +22,7 @@ Web app pessoal para documentar a rotina de trabalho combinando **Kanban**, **ti
 
 ## Status do projeto
 - [x] Documentação inicial e rascunho de layout
-- [ ] Fase 1: Interface e estrutura visual
-- [ ] Fase 2: Interatividade no front-end
-- [ ] Fase 3: API + SQLite
-- [ ] Fase 4: Autenticação e blindagem
+- [x] Fase 1: Interface e estrutura visual
+- [x] Fase 2: Interatividade no front-end
+- [x] Fase 3: API + SQLite
+- [x] Fase 4: Autenticação e blindagem
