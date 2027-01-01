@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 const crypto = require('crypto');
 const path = require('path');
@@ -151,6 +150,13 @@ app.post('/api/auth/register', async (req, res) => {
        VALUES ('TKT-002', ?, 'Ajustar consulta SQL do relatório', 'media', 'in_progress')`,
       [userId]
     );
+    await runAsync(
+      db,
+      `INSERT INTO ticket_sequences (user_id, last_number)
+       VALUES (?, 2)
+       ON CONFLICT(user_id) DO UPDATE SET last_number = MAX(last_number, 2)`,
+      [userId]
+    );
 
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
@@ -220,13 +226,23 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json(req.user);
 });
 
-async function getNextTicketId(db, userId) {
-  const rows = await allAsync(db, 'SELECT id FROM tickets WHERE user_id = ?', [userId]);
-  const maxNum = rows.reduce((acc, row) => {
-    const match = /^TKT-(\d+)$/.exec(row.id);
-    return match ? Math.max(acc, Number(match[1])) : acc;
-  }, 0);
-  return `TKT-${String(maxNum + 1).padStart(3, '0')}`;
+async function allocateNextTicketId(db, userId) {
+  await runAsync(
+    db,
+    `INSERT INTO ticket_sequences (user_id, last_number)
+     VALUES (?, 1)
+     ON CONFLICT(user_id) DO UPDATE SET last_number = last_number + 1`,
+    [userId]
+  );
+
+  const rows = await allAsync(
+    db,
+    'SELECT last_number FROM ticket_sequences WHERE user_id = ?',
+    [userId]
+  );
+
+  const nextNumber = rows[0]?.last_number ?? 1;
+  return `TKT-${String(nextNumber).padStart(3, '0')}`;
 }
 
 async function loadTicketBundle(db, userId, ticketId) {
@@ -325,8 +341,12 @@ app.post('/api/tickets', requireAuth, async (req, res) => {
   if (dueDate === undefined) return res.status(400).json({ error: 'Prazo inválido (use YYYY-MM-DD).' });
 
   const db = await openGuardedDb();
+  let inTx = false;
   try {
-    const id = await getNextTicketId(db, req.user.id);
+    await runAsync(db, 'BEGIN IMMEDIATE');
+    inTx = true;
+
+    const id = await allocateNextTicketId(db, req.user.id);
     await runAsync(
       db,
       `INSERT INTO tickets (id, user_id, title, description, requester, priority, status, due_date)
@@ -355,9 +375,19 @@ app.post('/api/tickets', requireAuth, async (req, res) => {
       [req.user.id, id]
     );
 
+    await runAsync(db, 'COMMIT');
+    inTx = false;
+
     const created = await loadTicketBundle(db, req.user.id, id);
     res.status(201).json(created);
   } catch (err) {
+    if (inTx) {
+      try {
+        await runAsync(db, 'ROLLBACK');
+      } catch {
+        // ignora erro de rollback se a transação não estiver ativa
+      }
+    }
     console.error(err);
     res.status(500).json({ error: 'Erro ao criar ticket.' });
   } finally {

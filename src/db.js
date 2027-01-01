@@ -86,6 +86,27 @@ async function initDb() {
 
   await runAsync(
     db,
+    `CREATE TABLE IF NOT EXISTS ticket_sequences (
+      user_id INTEGER NOT NULL,
+      last_number INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`
+  );
+
+  await runAsync(
+    db,
+    `INSERT OR IGNORE INTO ticket_sequences (user_id, last_number)
+     SELECT
+       user_id,
+       COALESCE(MAX(CAST(SUBSTR(id, 5) AS INTEGER)), 0)
+     FROM tickets
+     WHERE id GLOB 'TKT-[0-9]*'
+     GROUP BY user_id`
+  );
+
+  await runAsync(
+    db,
     `CREATE TABLE IF NOT EXISTS ticket_checklist (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL,
