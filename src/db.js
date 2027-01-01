@@ -111,6 +111,11 @@ async function initDb() {
     )`
   );
 
+  // Migração segura para ticket_checklist e ticket_notes já existentes
+  await ensureColumn(db, 'ticket_checklist', 'position', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(db, 'ticket_checklist', 'created_at', 'TEXT');
+  await ensureColumn(db, 'ticket_notes', 'kind', "TEXT NOT NULL DEFAULT 'comment'");
+
   await runAsync(
     db,
     `CREATE INDEX IF NOT EXISTS idx_tickets_user_archived

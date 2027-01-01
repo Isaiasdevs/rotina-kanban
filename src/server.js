@@ -15,6 +15,44 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 dias
 const ALLOWED_PRIORITIES = new Set(['baixa', 'media', 'alta']);
 const ALLOWED_STATUSES = new Set(['open', 'in_progress', 'waiting_approval', 'done']);
 
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function normalizeText(value, maxLen) {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function normalizeDueDate(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value !== 'string' || !DATE_REGEX.test(value.trim())) return undefined;
+  return value.trim();
+}
+
+function formatTicket(ticket, checklistRows = [], noteRows = []) {
+  return {
+    id: ticket.id,
+    title: ticket.title,
+    description: ticket.description || '',
+    requester: ticket.requester || '',
+    priority: ticket.priority,
+    status: ticket.status,
+    dueDate: ticket.due_date || null,
+    archivedAt: ticket.archived_at || null,
+    createdAt: ticket.created_at,
+    checklist: checklistRows.map((item) => ({
+      id: item.id,
+      text: item.text,
+      done: Boolean(item.done)
+    })),
+    notes: noteRows.map((row) => ({
+      id: row.id,
+      kind: row.kind || 'comment',
+      note: row.note,
+      createdAt: row.created_at
+    }))
+  };
+}
+
 app.use(helmet());
 app.use(express.json({ limit: '100kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
