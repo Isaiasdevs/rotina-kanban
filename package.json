@@ -1,0 +1,23 @@
+{
+  "name": "rotina-kanban",
+  "version": "1.0.0",
+  "description": "Web app pessoal para documentar a rotina de trabalho combinando **Kanban**, **tickets estilo Jira** e **checklist (To-Do)**.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "sqlite3": "^6.0.1"
+  }
+}
