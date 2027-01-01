@@ -2,12 +2,13 @@
   "name": "rotina-kanban",
   "version": "1.0.0",
   "description": "Web app pessoal para documentar a rotina de trabalho combinando **Kanban**, **tickets estilo Jira** e **checklist (To-Do)**.",
-  "main": "index.js",
+  "main": "src/server.js",
   "directories": {
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node src/server.js",
+    "test": "node tests/api.test.js"
   },
   "keywords": [],
   "author": "",
