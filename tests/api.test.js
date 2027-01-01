@@ -1,20 +1,30 @@
-
+require('dotenv').config();
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { Pool } = require('pg');
 
 const ROOT = path.join(__dirname, '..');
-const DB_FILE = path.join(ROOT, 'data', 'rotina-kanban.sqlite');
-const BACKUP_FILE = path.join(ROOT, 'data', 'rotina-kanban.sqlite.bak-test');
-const PORT = 3199;
+const PORT = Number(process.env.TEST_PORT) || 3199;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
+const DB_URL = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
+
+if (!DB_URL) {
+  throw new Error('Defina TEST_DATABASE_URL (recomendado) ou DATABASE_URL para rodar os testes.');
+}
+
+function shouldUseSsl() {
+  const flag = String(process.env.DATABASE_SSL || '').toLowerCase();
+  if (flag === 'true' || flag === '1' || flag === 'require') return true;
+  if (flag === 'false' || flag === '0') return false;
+  return process.env.NODE_ENV === 'production';
+}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitForServer(timeoutMs = 10000) {
+async function waitForServer(timeoutMs = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -23,7 +33,7 @@ async function waitForServer(timeoutMs = 10000) {
     } catch {
       // ainda subindo
     }
-    await sleep(150);
+    await sleep(200);
   }
   throw new Error('Servidor de teste não respondeu a tempo.');
 }
@@ -58,16 +68,30 @@ function createClient() {
   };
 }
 
+async function cleanupTestUsers(pool, emails) {
+  if (!emails.length) return;
+  await pool.query('DELETE FROM users WHERE email = ANY($1::text[])', [emails]);
+}
+
 async function main() {
-  const hadDb = fs.existsSync(DB_FILE);
-  if (hadDb) {
-    fs.copyFileSync(DB_FILE, BACKUP_FILE);
-    fs.unlinkSync(DB_FILE);
-  }
+  const stamp = Date.now();
+  const emailA = `gerente.a.${stamp}@empresa.local`;
+  const emailB = `gerente.b.${stamp}@empresa.local`;
+  const createdEmails = [emailA, emailB];
+
+  const pool = new Pool({
+    connectionString: DB_URL,
+    ssl: shouldUseSsl() ? { rejectUnauthorized: false } : false
+  });
 
   const server = spawn(process.execPath, ['src/server.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT), NODE_ENV: 'test' },
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      NODE_ENV: 'test',
+      DATABASE_URL: DB_URL
+    },
     stdio: ['ignore', 'pipe', 'pipe']
   });
 
@@ -86,8 +110,6 @@ async function main() {
 
     // 2. Cadastro + sessão do usuário A
     const userA = createClient();
-    const stamp = Date.now();
-    const emailA = `gerente.a.${stamp}@empresa.local`;
     const regA = await userA.request('POST', '/api/auth/register', {
       email: emailA,
       password: 'Password123!'
@@ -135,7 +157,7 @@ async function main() {
     // 5. Isolamento entre usuários (usuário B não acessa ticket de A)
     const userB = createClient();
     const regB = await userB.request('POST', '/api/auth/register', {
-      email: `gerente.b.${stamp}@empresa.local`,
+      email: emailB,
       password: 'Password123!'
     });
     assert.equal(regB.status, 201);
@@ -159,13 +181,15 @@ async function main() {
     console.log('Todos os testes de API passaram.');
   } finally {
     server.kill('SIGTERM');
-    await sleep(300);
+    await sleep(400);
 
-    if (hadDb) {
-      if (fs.existsSync(DB_FILE)) fs.unlinkSync(DB_FILE);
-      fs.copyFileSync(BACKUP_FILE, DB_FILE);
-      fs.unlinkSync(BACKUP_FILE);
+    try {
+      await cleanupTestUsers(pool, createdEmails);
+    } catch (cleanupErr) {
+      console.error('Falha ao limpar usuários de teste:', cleanupErr);
     }
+    await pool.end().catch(() => {});
+
     if (stderr.trim()) {
       console.error('stderr do servidor:', stderr.trim());
     }
